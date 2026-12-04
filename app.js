@@ -266,14 +266,13 @@
   }
   keys.forEach(function (k, i) {
     k.addEventListener('pointerdown', function (e) {
-      ensureAudio();
       // 触摸时浏览器会把手指「锁」在按下的那块上；放开它，划过别的方块才收得到。
       try { k.releasePointerCapture(e.pointerId); } catch (err) { /* 不支持就算了 */ }
       dragging = true;
       hit(i);
     });
     k.addEventListener('pointerenter', function () { if (dragging) hit(i, { small: true, soft: true }); });
-    k.addEventListener('click', function (e) { if (e.detail === 0) { ensureAudio(); hit(i, { tap: true }); } });
+    k.addEventListener('click', function (e) { if (e.detail === 0) hit(i, { tap: true }); });
   });
   function release() { dragging = false; keys.forEach(function (_, j) { setDown(j, false); }); }
   window.addEventListener('pointerup', release);
@@ -299,7 +298,6 @@
     return 440 * Math.pow(2, (60 + 12 * Math.floor(idx / 5) + steps[idx % 5] - 69) / 12);
   }
   canvas.addEventListener('pointerdown', function (e) {
-    ensureAudio();
     var p = local(e);
     ptr = { id: e.pointerId, x: p.x, y: p.y, sx: p.x, sy: p.y, moved: false, glide: 0, last: 0 };
     try { canvas.setPointerCapture(e.pointerId); } catch (err) { /* 不支持就算了 */ }
@@ -339,7 +337,6 @@
   });
   // 换一张纸：纸面清空，logo 从左到右跳一遍、弹一遍，不滴墨。
   document.getElementById('fresh').addEventListener('click', function () {
-    ensureAudio();
     polys = []; anims = []; drips = []; strokes = [];
     makeFlecks(); dirty = true;
     [0, 1, 2, 3, 4].forEach(function (i, j) { later(function () { hit(i, { tap: true, motif: true }); }, j * 160); });
@@ -365,15 +362,46 @@
     // 键盘切到印章时也弹（鼠标点击引起的聚焦不算，免得和悬停弹两遍）。
     seal.addEventListener('focus', function () { if (seal.matches(':focus-visible')) playMotif(); });
   });
-  stage.addEventListener('pointerdown', function () { ensureAudio(); });
 
   // ---- 声音 ----
-  var audio = null, noise = null, cache = {};
-  function ensureAudio() {
-    if (audio) { if (audio.ac.state === 'suspended') audio.ac.resume(); return audio; }
+  // 浏览器要访客先碰一下页面才准出声：鼠标是按下的那一刻，手机触屏要等手指抬起。
+  // 所以声音引擎在页面打开时就先建好（这时是暂停的），访客一碰页面就打开它；
+  // 还没打开时按下的音先记着，一打开就补上；等了太久（超过 LATE）的不补，免得过一会儿才响。
+  var audio = null, noise = null, cache = {}, waiting = [];
+  var LATE = 500;
+  function unlockAudio() {
+    var a = warmAudio();
+    if (!a || a.ac.state === 'running' || document.hidden) return;
+    var p = a.ac.resume();
+    if (p && p.catch) p.catch(function () { /* 这次不准出声，等下一次碰页面 */ });
+    // 老版本的 iOS 还要在这一下里真的放点什么才算解锁：放一个采样的静音。
+    var s = a.ac.createBufferSource();
+    s.buffer = a.ac.createBuffer(1, 1, a.ac.sampleRate);
+    s.connect(a.ac.destination);
+    s.start(0);
+  }
+  ['pointerdown', 'pointerup', 'mousedown', 'touchend', 'keydown', 'click'].forEach(function (type) {
+    document.addEventListener(type, unlockAudio, true);
+  });
+  // 切到别的标签页、锁屏时暂停，省电也把声卡让出来；回来时马上接着开（访客碰过页面，不用再点一下）。
+  document.addEventListener('visibilitychange', function () {
+    if (!audio) return;
+    if (document.hidden) { if (audio.ac.state === 'running') audio.ac.suspend(); }
+    else unlockAudio();
+  });
+  function flush() {
+    if (!audio || audio.ac.state !== 'running') return;
+    var t = performance.now(), list = waiting;
+    waiting = [];
+    list.forEach(function (n) { if (t - n.t < LATE) play(n.f, n.v, n.p); });
+  }
+  function warmAudio() {
+    if (audio) return audio;
     var AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) return null;
     var ac = new AC();
+    if (ac.addEventListener) ac.addEventListener('statechange', flush);
+    else ac.onstatechange = flush;
     var master = ac.createGain(); master.gain.value = muted ? 0 : 0.9;
     var comp = ac.createDynamicsCompressor(); comp.threshold.value = -18; comp.ratio.value = 2.5; comp.attack.value = 0.01;
     // 偏暖的大厅混响：噪声先过一道低通再按指数衰减；前面留 25ms 的预延迟。
@@ -403,7 +431,15 @@
     return audio;
   }
   function pluck(freq, vol, pan) {
-    if (!audio || muted) return;
+    if (muted) return;
+    if (!audio || audio.ac.state !== 'running') {
+      waiting.push({ f: freq, v: vol, p: pan, t: performance.now() });
+      if (waiting.length > 16) waiting.shift();
+      return;
+    }
+    play(freq, vol, pan);
+  }
+  function play(freq, vol, pan) {
     if (CONFIG.voice === 'harp') harp(freq, vol, pan);
     else if (CONFIG.voice === 'guitar') guitar(freq, vol, pan);
     else kalimba(freq, vol, pan);
@@ -526,4 +562,6 @@
   else window.addEventListener('resize', resize);
   requestAnimationFrame(tick);
   compose();
+  // 第一帧画出来以后、开场墨滴落下之前，先把声音引擎建好（第一次建要一两百毫秒，不让它卡在访客的第一下上）。
+  requestAnimationFrame(function () { setTimeout(warmAudio, 0); });
 })();
